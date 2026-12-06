@@ -4,6 +4,8 @@ import json
 import os
 import re
 import smtplib
+import time
+import uuid
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
@@ -21,6 +23,8 @@ METADATA_TOKEN_URL = (
     "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
 )
 HISTORY_LIMIT = 20
+EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+PHONE_RE = re.compile(r"(?:\+?\d[\d\-\s()]{8,}\d)")
 
 
 class _HtmlToText(HTMLParser):
@@ -35,6 +39,11 @@ class _HtmlToText(HTMLParser):
 
     def get_text(self) -> str:
         return re.sub(r"\s+", " ", "".join(self._chunks)).strip()
+
+
+def _mask_pii(text: str) -> str:
+    masked = EMAIL_RE.sub("[EMAIL]", text or "")
+    return PHONE_RE.sub("[PHONE]", masked)
 
 
 def _require_env(name: str) -> str:
@@ -111,57 +120,114 @@ def _create_ydb_pool() -> tuple[ydb.Driver, ydb.SessionPool]:
     return driver, ydb.SessionPool(driver)
 
 
-def _load_history(pool: ydb.SessionPool, thread_id: str) -> list[dict[str, str]]:
+def _load_history(pool: ydb.SessionPool, user_id: str) -> list[dict[str, str]]:
     def callee(session: ydb.Session) -> list[dict[str, str]]:
         query = """
-            DECLARE $thread_id AS Utf8;
-            SELECT role, content
+            DECLARE $user_id AS Utf8;
+            SELECT role, text, created_at
             FROM messages
-            WHERE thread_id = $thread_id
-            ORDER BY created_at
+            WHERE user_id = $user_id
+            ORDER BY created_at DESC
             LIMIT {limit};
         """.format(limit=HISTORY_LIMIT)
         prepared = session.prepare(query)
         result_sets = session.transaction().execute(
             prepared,
-            {"$thread_id": thread_id},
+            {"$user_id": user_id},
             commit_tx=True,
         )
         rows: list[dict[str, str]] = []
         for row in result_sets[0].rows:
-            rows.append({"role": row.role, "content": row.content})
+            rows.append({"role": row.role, "text": row.text})
+        rows.reverse()
         return rows
 
     return pool.retry_operation_sync(callee)
 
 
-def _append_message(
+def _insert_message(
     pool: ydb.SessionPool,
-    thread_id: str,
+    *,
+    message_id: str,
+    user_id: str,
     role: str,
-    content: str,
-    created_at: datetime,
+    text: str,
+    model: str | None,
+    tokens_in: int,
+    tokens_out: int,
+    latency_ms: int,
+    ticket_id: str | None = None,
 ) -> None:
+    now = datetime.now(timezone.utc)
+
     def callee(session: ydb.Session) -> None:
         query = """
-            DECLARE $thread_id AS Utf8;
-            DECLARE $created_at AS Timestamp;
+            DECLARE $id AS Utf8;
+            DECLARE $user_id AS Utf8;
+            DECLARE $ticket_id AS Utf8?;
             DECLARE $role AS Utf8;
-            DECLARE $content AS Utf8;
-            UPSERT INTO messages (thread_id, created_at, role, content)
-            VALUES ($thread_id, $created_at, $role, $content);
+            DECLARE $text AS Utf8;
+            DECLARE $model AS Utf8?;
+            DECLARE $tokens_in AS Uint64;
+            DECLARE $tokens_out AS Uint64;
+            DECLARE $latency_ms AS Uint32;
+            DECLARE $created_at AS Timestamp;
+            UPSERT INTO messages (
+                id, user_id, ticket_id, role, text, model,
+                tokens_in, tokens_out, latency_ms, created_at
+            )
+            VALUES (
+                $id, $user_id, $ticket_id, $role, $text, $model,
+                $tokens_in, $tokens_out, $latency_ms, $created_at
+            );
         """
         prepared = session.prepare(query)
         session.transaction().execute(
             prepared,
             {
-                "$thread_id": thread_id,
-                "$created_at": created_at,
+                "$id": message_id,
+                "$user_id": user_id,
+                "$ticket_id": ticket_id,
                 "$role": role,
-                "$content": content,
+                "$text": text,
+                "$model": model,
+                "$tokens_in": tokens_in,
+                "$tokens_out": tokens_out,
+                "$latency_ms": latency_ms,
+                "$created_at": now,
             },
             commit_tx=True,
         )
+
+    pool.retry_operation_sync(callee)
+
+
+def _attach_ticket_id(
+    pool: ydb.SessionPool,
+    user_id: str,
+    message_ids: list[str],
+    ticket_id: str,
+) -> None:
+    def callee(session: ydb.Session) -> None:
+        query = """
+            DECLARE $user_id AS Utf8;
+            DECLARE $id AS Utf8;
+            DECLARE $ticket_id AS Utf8;
+            UPDATE messages
+            SET ticket_id = $ticket_id
+            WHERE user_id = $user_id AND id = $id;
+        """
+        prepared = session.prepare(query)
+        for message_id in message_ids:
+            session.transaction().execute(
+                prepared,
+                {
+                    "$user_id": user_id,
+                    "$id": message_id,
+                    "$ticket_id": ticket_id,
+                },
+                commit_tx=True,
+            )
 
     pool.retry_operation_sync(callee)
 
@@ -170,42 +236,21 @@ def _build_agent_input(history: list[dict[str, str]], user_text: str) -> list[di
     items: list[dict[str, str]] = []
     for item in history:
         role = item.get("role", "")
-        if role not in {"user", "assistant"}:
+        if role == "agent":
+            api_role = "assistant"
+        elif role == "user":
+            api_role = "user"
+        else:
             continue
-        content = (item.get("content") or "").strip()
+        content = (item.get("text") or "").strip()
         if not content:
             continue
-        items.append({"role": role, "content": content})
+        items.append({"role": api_role, "content": content})
     items.append({"role": "user", "content": user_text})
     return items
 
 
-def _call_responses_api(
-    iam_token: str,
-    folder_id: str,
-    prompt_id: str,
-    agent_input: list[dict[str, str]],
-) -> str:
-    """Calls Yandex AI Studio Responses API and returns assistant text."""
-    response = requests.post(
-        RESPONSES_URL,
-        headers={
-            "Authorization": f"Bearer {iam_token}",
-            "Content-Type": "application/json",
-            "OpenAI-Project": folder_id,
-            "x-folder-id": folder_id,
-        },
-        data=json.dumps(
-            {
-                "prompt": {"id": prompt_id},
-                "input": agent_input,
-            },
-            ensure_ascii=False,
-        ),
-        timeout=90,
-    )
-    response.raise_for_status()
-    payload = response.json()
+def _extract_output_text(payload: dict[str, Any]) -> str:
     text = payload.get("output_text")
     if isinstance(text, str) and text.strip():
         return text.strip()
@@ -216,10 +261,70 @@ def _call_responses_api(
         for part in item.get("content") or []:
             if part.get("type") in {"output_text", "text"} and part.get("text"):
                 chunks.append(str(part["text"]))
-    joined = "\n".join(chunks).strip()
-    if not joined:
-        raise RuntimeError(f"Empty response from Responses API: {payload}")
-    return joined
+    return "\n".join(chunks).strip()
+
+
+def _extract_ticket_id(payload: dict[str, Any]) -> str | None:
+    for item in payload.get("output") or []:
+        if item.get("type") != "mcp_call":
+            continue
+        name = item.get("name") or item.get("tool_name") or ""
+        if name != "create-ticket":
+            continue
+        raw_output = item.get("output")
+        parsed: Any = raw_output
+        if isinstance(raw_output, str):
+            try:
+                parsed = json.loads(raw_output)
+            except json.JSONDecodeError:
+                parsed = {}
+        if isinstance(parsed, dict):
+            ticket_id = parsed.get("ticket_id") or parsed.get("id")
+            if ticket_id:
+                return str(ticket_id)
+    return None
+
+
+def _responses_authorization(iam_token: str) -> str:
+    api_key = os.environ.get("AI_STUDIO_API_KEY", "").strip()
+    if api_key:
+        return f"Api-Key {api_key}"
+    return f"Bearer {iam_token}"
+
+
+def _call_responses_api(
+    iam_token: str,
+    folder_id: str,
+    prompt_id: str,
+    agent_input: list[dict[str, str]],
+    mcp_server_url: str,
+) -> dict[str, Any]:
+    """Calls Yandex AI Studio Responses API and returns the full JSON payload."""
+    body: dict[str, Any] = {
+        "prompt": {"id": prompt_id},
+        "input": agent_input,
+        "tools": [
+            {
+                "type": "mcp",
+                "server_label": "ydb-tickets",
+                "server_url": mcp_server_url,
+                "require_approval": "never",
+            }
+        ],
+    }
+    response = requests.post(
+        RESPONSES_URL,
+        headers={
+            "Authorization": _responses_authorization(iam_token),
+            "Content-Type": "application/json",
+            "OpenAI-Project": folder_id,
+            "x-folder-id": folder_id,
+        },
+        data=json.dumps(body, ensure_ascii=False),
+        timeout=90,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 def _send_reply(
@@ -257,6 +362,8 @@ def _process_message(
     iam_token: str,
     folder_id: str,
     prompt_id: str,
+    mcp_server_url: str,
+    agent_model: str,
 ) -> None:
     status, data = imap.fetch(num, "(RFC822)")
     if status != "OK" or not data or not data[0]:
@@ -269,22 +376,56 @@ def _process_message(
     body = _extract_body(msg)
     if not body:
         raise RuntimeError("Message has empty body")
+    user_id = from_addr.lower()
+    masked_body = _mask_pii(body)
     subject = msg.get("Subject", "") or ""
     message_id = (msg.get("Message-ID") or "").strip()
     references = (msg.get("References") or "").strip()
-    history = _load_history(pool, from_addr.lower())
+    history = _load_history(pool, user_id)
     agent_input = _build_agent_input(history, body)
-    answer = _call_responses_api(iam_token, folder_id, prompt_id, agent_input)
-    _send_reply(from_addr, subject, answer, message_id, references)
-    now = datetime.now(timezone.utc)
-    _append_message(pool, from_addr.lower(), "user", body, now)
-    _append_message(
+    user_msg_id = str(uuid.uuid4())
+    _insert_message(
         pool,
-        from_addr.lower(),
-        "assistant",
-        answer,
-        datetime.now(timezone.utc),
+        message_id=user_msg_id,
+        user_id=user_id,
+        role="user",
+        text=masked_body,
+        model=None,
+        tokens_in=0,
+        tokens_out=0,
+        latency_ms=0,
     )
+    started = time.monotonic()
+    payload = _call_responses_api(
+        iam_token,
+        folder_id,
+        prompt_id,
+        agent_input,
+        mcp_server_url,
+    )
+    latency_ms = int((time.monotonic() - started) * 1000)
+    answer = _extract_output_text(payload)
+    if not answer:
+        raise RuntimeError(f"Empty response from Responses API: {payload}")
+    usage = payload.get("usage") or {}
+    tokens_in = int(usage.get("input_tokens") or 0)
+    tokens_out = int(usage.get("output_tokens") or 0)
+    agent_msg_id = str(uuid.uuid4())
+    _insert_message(
+        pool,
+        message_id=agent_msg_id,
+        user_id=user_id,
+        role="agent",
+        text=_mask_pii(answer),
+        model=agent_model,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        latency_ms=latency_ms,
+    )
+    ticket_id = _extract_ticket_id(payload)
+    if ticket_id:
+        _attach_ticket_id(pool, user_id, [user_msg_id, agent_msg_id], ticket_id)
+    _send_reply(from_addr, subject, answer, message_id, references)
 
 
 def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str, Any]:
@@ -299,6 +440,8 @@ def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str
         imap_password = _require_env("IMAP_PASSWORD")
         folder_id = _require_env("YC_FOLDER_ID")
         prompt_id = _require_env("PROMPT_ID")
+        mcp_server_url = _require_env("MCP_SERVER_URL")
+        agent_model = os.environ.get("AGENT_MODEL", "").strip() or f"prompt/{prompt_id}"
         iam_token = _fetch_iam_token()
         driver, pool = _create_ydb_pool()
         with imaplib.IMAP4_SSL(imap_host, 993) as imap:
@@ -310,7 +453,16 @@ def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str
             numbers = data[0].split() if data and data[0] else []
             for num in numbers:
                 try:
-                    _process_message(imap, num, pool, iam_token, folder_id, prompt_id)
+                    _process_message(
+                        imap,
+                        num,
+                        pool,
+                        iam_token,
+                        folder_id,
+                        prompt_id,
+                        mcp_server_url,
+                        agent_model,
+                    )
                     processed += 1
                 except Exception as err:
                     errors.append(f"{num!r}: {err}")

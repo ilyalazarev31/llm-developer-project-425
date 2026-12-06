@@ -1,0 +1,14 @@
+- name: create-ticket
+  description: "Create a support ticket in YDB for the employee. Use when the user asks to create a ticket or the issue cannot be resolved from knowledge."
+  input_json_schema: '{"type":"object","properties":{"user_id":{"type":"string","description":"Employee email"},"category":{"type":"string","description":"bug | docs | feature | access"},"text":{"type":"string","description":"Ticket description"}},"required":["user_id","category","text"]}'
+  action:
+    function_call:
+      function_id: d4eqrgsfa1nftj6l9on3
+      tag: $latest
+- name: list-my-tickets
+  description: "List support tickets previously created by the employee. Use when the user asks about their tickets or request status."
+  input_json_schema: '{"type":"object","properties":{"user_id":{"type":"string","description":"Employee email"}},"required":["user_id"]}'
+  action:
+    function_call:
+      function_id: d4eqrgsfa1nftj6l9on3
+      tag: $latest
