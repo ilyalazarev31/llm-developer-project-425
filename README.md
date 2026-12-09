@@ -16,20 +16,39 @@ Lockbox). Сдача — репозиторий с конфигами и раб�
 
 ## Стек
 
-- Разное
+- Yandex Cloud Functions, Workflows, MCP Hub, Lockbox
+- YDB Serverless, AI Studio Responses API
+- IMAP/SMTP (Яндекс Почта)
 
 ## Установка
-
-<!-- Опишите установку: клонирование, зависимости, переменные окружения -->
 
 ```bash
 git clone https://github.com/ilyalazarev31/llm-developer-project-425.git
 cd llm-developer-project-425
+cp env.example .env
 ```
+
+Заполните `.env` (YDB, почта, `PROMPT_ID`, `MCP_SERVER_URL`, `OPERATOR_EMAIL`).
 
 ## Использование
 
-<!-- Добавьте примеры запуска и запись asciinema — именно это смотрит работодатель -->
+### email-poller (pull)
+
+Cloud Function по timer-триггеру раз в минуту читает UNSEEN-письма, пишет историю в YDB, вызывает агента (Responses API + MCP `ydb-tickets`) и отвечает по SMTP.
+
+Подходит для низкой задержки на входящие обращения.
+
+### daily-escalation (workflow)
+
+YaWL workflow по cron `0 9 * * * *` (Europe/Moscow): выбирает открытые тикеты старше 24 часов, формирует дайджест через `aiStudioAgent`, помечает их `escalated` и шлёт письмо оператору через CF `email-sender`.
+
+Подходит для пакетной эскалации и операторского дайджеста, а не для мгновенного ответа пользователю.
+
+Ручной запуск:
+
+```bash
+yc serverless workflow execution start daily-escalation
+```
 
 ---
 

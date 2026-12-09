@@ -1,0 +1,115 @@
+yawl: "0.1"
+start: select_overdue
+steps:
+  select_overdue:
+    databaseQuery:
+      connection:
+        type: YDB
+        host: ydb.serverless.yandexcloud.net
+        port: 2135
+        database: /ru-central1/b1ghqh50dkbtau86v3ps/etnvgm3aupne2keho6or
+        ssl: true
+        iam: true
+      query: >
+        SELECT id, user_id, category, status, text, created_at
+        FROM tickets
+        WHERE status = 'open'
+          AND created_at < CurrentUtcTimestamp() - Interval('PT24H')
+      mode: QUERY
+      output: '\({tickets: .ResultSets[0]})'
+      timeout: 30s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - STEP_TIMEOUT
+          - DATABASE_QUERY_UNAVAILABLE
+        initialDelay: 2s
+        maxDelay: 30s
+        retryCount: 3
+        backoffRate: 2
+      next: check_overdue
+
+  check_overdue:
+    switch:
+      choices:
+        - condition: '.tickets | length > 0'
+          next: make_digest
+        - condition: "true"
+          next: no_work
+
+  make_digest:
+    aiStudioAgent:
+      promptTemplateId: fvtk4ro1oocv4u76d9fi
+      message: >-
+        \("Сформируй краткий дайджест для оператора Help Desk по просроченным открытым тикетам. Перечисли id, user_id, category, текст и возраст. Без лишней воды. Тикеты (JSON): " + (.tickets | tostring))
+      output: '\({digest: .Result})'
+      timeout: 60s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - STEP_TIMEOUT
+          - HTTP_CALL_500
+          - HTTP_CALL_502
+          - HTTP_CALL_503
+          - HTTP_CALL_504
+        initialDelay: 2s
+        maxDelay: 30s
+        retryCount: 3
+        backoffRate: 2
+      next: mark_escalated
+
+  mark_escalated:
+    databaseQuery:
+      connection:
+        type: YDB
+        host: ydb.serverless.yandexcloud.net
+        port: 2135
+        database: /ru-central1/b1ghqh50dkbtau86v3ps/etnvgm3aupne2keho6or
+        ssl: true
+        iam: true
+      query: >
+        UPDATE tickets
+        SET status = 'escalated', updated_at = CurrentUtcTimestamp()
+        WHERE status = 'open'
+          AND created_at < CurrentUtcTimestamp() - Interval('PT24H')
+      mode: EXEC
+      timeout: 30s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - STEP_TIMEOUT
+          - DATABASE_QUERY_UNAVAILABLE
+        initialDelay: 2s
+        maxDelay: 30s
+        retryCount: 3
+        backoffRate: 2
+      next: send_digest
+
+  send_digest:
+    httpCall:
+      url: https://functions.yandexcloud.net/d4eotq967rsrngqmt01d
+      method: POST
+      headers:
+        Content-Type: application/json
+      body: '\({subject: "Helpdesk: overdue tickets digest", body: .digest})'
+      output: '\({mail: .})'
+      timeout: 30s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - STEP_TIMEOUT
+          - HTTP_CALL_500
+          - HTTP_CALL_502
+          - HTTP_CALL_503
+          - HTTP_CALL_504
+        initialDelay: 2s
+        maxDelay: 30s
+        retryCount: 3
+        backoffRate: 2
+      next: done
+
+  no_work:
+    success: {}
+
+  done:
+    success: {}
