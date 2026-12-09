@@ -12,6 +12,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import parseaddr
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -25,6 +26,22 @@ METADATA_TOKEN_URL = (
 HISTORY_LIMIT = 20
 EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 PHONE_RE = re.compile(r"(?:\+?\d[\d\-\s()]{8,}\d)")
+_INSTRUCTIONS_CACHE: str | None = None
+
+
+def _load_agent_instructions() -> str:
+    global _INSTRUCTIONS_CACHE
+    if _INSTRUCTIONS_CACHE is not None:
+        return _INSTRUCTIONS_CACHE
+    candidates = [
+        Path(__file__).with_name("agent_instructions.md"),
+        Path(__file__).resolve().parent / "ydb_tickets" / "agent-instructions.md",
+    ]
+    for path in candidates:
+        if path.is_file():
+            _INSTRUCTIONS_CACHE = path.read_text(encoding="utf-8").strip()
+            return _INSTRUCTIONS_CACHE
+    raise RuntimeError("agent instructions file not found")
 
 
 class _HtmlToText(HTMLParser):
@@ -298,18 +315,24 @@ def _call_responses_api(
     prompt_id: str,
     agent_input: list[dict[str, str]],
     mcp_server_url: str,
+    vector_store_id: str,
 ) -> dict[str, Any]:
     """Calls Yandex AI Studio Responses API and returns the full JSON payload."""
     body: dict[str, Any] = {
         "prompt": {"id": prompt_id},
+        "instructions": _load_agent_instructions(),
         "input": agent_input,
         "tools": [
+            {
+                "type": "file_search",
+                "vector_store_ids": [vector_store_id],
+            },
             {
                 "type": "mcp",
                 "server_label": "ydb-tickets",
                 "server_url": mcp_server_url,
                 "require_approval": "never",
-            }
+            },
         ],
     }
     response = requests.post(
@@ -363,6 +386,7 @@ def _process_message(
     folder_id: str,
     prompt_id: str,
     mcp_server_url: str,
+    vector_store_id: str,
     agent_model: str,
 ) -> None:
     status, data = imap.fetch(num, "(RFC822)")
@@ -402,6 +426,7 @@ def _process_message(
         prompt_id,
         agent_input,
         mcp_server_url,
+        vector_store_id,
     )
     latency_ms = int((time.monotonic() - started) * 1000)
     answer = _extract_output_text(payload)
@@ -441,6 +466,7 @@ def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str
         folder_id = _require_env("YC_FOLDER_ID")
         prompt_id = _require_env("PROMPT_ID")
         mcp_server_url = _require_env("MCP_SERVER_URL")
+        vector_store_id = _require_env("VECTOR_STORE_ID")
         agent_model = os.environ.get("AGENT_MODEL", "").strip() or f"prompt/{prompt_id}"
         iam_token = _fetch_iam_token()
         driver, pool = _create_ydb_pool()
@@ -461,6 +487,7 @@ def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str
                         folder_id,
                         prompt_id,
                         mcp_server_url,
+                        vector_store_id,
                         agent_model,
                     )
                     processed += 1
