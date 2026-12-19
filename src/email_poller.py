@@ -19,13 +19,16 @@ import requests
 import ydb
 import ydb.iam
 
+try:
+    from security import log_event, mask_pii
+except ImportError:
+    from src.security import log_event, mask_pii
+
 RESPONSES_URL = "https://rest-assistant.api.cloud.yandex.net/v1/responses"
 METADATA_TOKEN_URL = (
     "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
 )
 HISTORY_LIMIT = 20
-EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
-PHONE_RE = re.compile(r"(?:\+?\d[\d\-\s()]{8,}\d)")
 _INSTRUCTIONS_CACHE: str | None = None
 
 
@@ -56,11 +59,6 @@ class _HtmlToText(HTMLParser):
 
     def get_text(self) -> str:
         return re.sub(r"\s+", " ", "".join(self._chunks)).strip()
-
-
-def _mask_pii(text: str) -> str:
-    masked = EMAIL_RE.sub("[EMAIL]", text or "")
-    return PHONE_RE.sub("[PHONE]", masked)
 
 
 def _require_env(name: str) -> str:
@@ -176,6 +174,7 @@ def _insert_message(
     ticket_id: str | None = None,
 ) -> None:
     now = datetime.now(timezone.utc)
+    safe_text = mask_pii(text)
 
     def callee(session: ydb.Session) -> None:
         query = """
@@ -206,7 +205,7 @@ def _insert_message(
                 "$user_id": user_id,
                 "$ticket_id": ticket_id,
                 "$role": role,
-                "$text": text,
+                "$text": safe_text,
                 "$model": model,
                 "$tokens_in": tokens_in,
                 "$tokens_out": tokens_out,
@@ -401,7 +400,6 @@ def _process_message(
     if not body:
         raise RuntimeError("Message has empty body")
     user_id = from_addr.lower()
-    masked_body = _mask_pii(body)
     subject = msg.get("Subject", "") or ""
     message_id = (msg.get("Message-ID") or "").strip()
     references = (msg.get("References") or "").strip()
@@ -413,7 +411,7 @@ def _process_message(
         message_id=user_msg_id,
         user_id=user_id,
         role="user",
-        text=masked_body,
+        text=body,
         model=None,
         tokens_in=0,
         tokens_out=0,
@@ -431,7 +429,11 @@ def _process_message(
     latency_ms = int((time.monotonic() - started) * 1000)
     answer = _extract_output_text(payload)
     if not answer:
-        raise RuntimeError(f"Empty response from Responses API: {payload}")
+        response_id = payload.get("id")
+        response_status = payload.get("status")
+        raise RuntimeError(
+            f"Empty response from Responses API (id={response_id}, status={response_status})"
+        )
     usage = payload.get("usage") or {}
     tokens_in = int(usage.get("input_tokens") or 0)
     tokens_out = int(usage.get("output_tokens") or 0)
@@ -441,7 +443,7 @@ def _process_message(
         message_id=agent_msg_id,
         user_id=user_id,
         role="agent",
-        text=_mask_pii(answer),
+        text=answer,
         model=agent_model,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
@@ -450,6 +452,14 @@ def _process_message(
     ticket_id = _extract_ticket_id(payload)
     if ticket_id:
         _attach_ticket_id(pool, user_id, [user_msg_id, agent_msg_id], ticket_id)
+    log_event(
+        "MESSAGE_PROCESSED",
+        latency_ms=latency_ms,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        has_ticket=bool(ticket_id),
+        ticket_id=ticket_id,
+    )
     _send_reply(from_addr, subject, answer, message_id, references)
 
 
@@ -492,17 +502,22 @@ def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str
                     )
                     processed += 1
                 except Exception as err:
-                    errors.append(f"{num!r}: {err}")
+                    safe_err = mask_pii(str(err))
+                    errors.append(f"{num!r}: {safe_err}")
+                    log_event("MESSAGE_ERROR", level="ERROR", reason=type(err).__name__)
                 finally:
                     try:
                         _imap_mark_seen(imap, num)
                     except Exception as mark_err:
-                        errors.append(f"mark_seen {num!r}: {mark_err}")
+                        errors.append(f"mark_seen {num!r}: {mask_pii(str(mark_err))}")
     except Exception as err:
-        errors.append(str(err))
+        safe_err = mask_pii(str(err))
+        errors.append(safe_err)
+        log_event("POLL_ERROR", level="ERROR", reason=type(err).__name__)
     finally:
         if pool is not None:
             pool.stop()
         if driver is not None:
             driver.stop()
+    log_event("POLL_COMPLETED", processed=processed, error_count=len(errors))
     return {"processed": processed, "errors": errors}

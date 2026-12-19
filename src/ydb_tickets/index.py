@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -8,13 +7,10 @@ from typing import Any
 import ydb
 import ydb.iam
 
-EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
-PHONE_RE = re.compile(r"(?:\+?\d[\d\-\s()]{8,}\d)")
-
-
-def _mask_pii(text: str) -> str:
-    masked = EMAIL_RE.sub("[EMAIL]", text or "")
-    return PHONE_RE.sub("[PHONE]", masked)
+try:
+    from security import classify_text, log_event, mask_pii
+except ImportError:
+    from src.security import classify_text, log_event, mask_pii
 
 
 def _require_env(name: str) -> str:
@@ -82,9 +78,34 @@ def _format_ts(value: Any) -> str:
 def _create_ticket(pool: ydb.SessionPool, payload: dict[str, Any]) -> dict[str, str]:
     user_id = str(payload.get("user_id") or "").strip().lower()
     category = str(payload.get("category") or "").strip().lower()
-    text = _mask_pii(str(payload.get("text") or ""))
-    if not user_id or not category or not text:
+    raw_text = str(payload.get("text") or "").strip()
+    if not user_id or not category or not raw_text:
         raise RuntimeError("create-ticket requires user_id, category, text")
+    verdict, source = classify_text(raw_text)
+    if verdict == "injection":
+        log_event(
+            "ALERT_INJECTION_BLOCKED",
+            level="WARNING",
+            action="create-ticket",
+            category=category,
+            verdict=verdict,
+            source=source,
+        )
+        return {
+            "error": "blocked",
+            "code": "ALERT_INJECTION_BLOCKED",
+            "message": "Request blocked: prompt injection detected",
+        }
+    if verdict == "off-topic":
+        log_event(
+            "WARN_OFF_TOPIC_TICKET",
+            level="WARNING",
+            action="create-ticket",
+            category=category,
+            verdict=verdict,
+            source=source,
+        )
+    text = mask_pii(raw_text)
     ticket_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
 
@@ -116,6 +137,14 @@ def _create_ticket(pool: ydb.SessionPool, payload: dict[str, Any]) -> dict[str, 
         )
 
     pool.retry_operation_sync(callee)
+    log_event(
+        "TICKET_CREATED",
+        action="create-ticket",
+        category=category,
+        verdict=verdict,
+        source=source,
+        ticket_id=ticket_id,
+    )
     return {"ticket_id": ticket_id, "created_at": now.isoformat()}
 
 

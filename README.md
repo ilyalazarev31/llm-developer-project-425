@@ -50,6 +50,32 @@ YaWL workflow по cron `0 9 * * * *` (Europe/Moscow): выбирает откр
 yc serverless workflow execution start daily-escalation
 ```
 
+## Безопасность: Trusted vs Untrusted, модерация и PII
+
+### Разделение контекста
+
+- **Trusted-контекст:** системный промпт агента (`src/ydb_tickets/agent-instructions.md`), конфигурация MCP-инструментов (`src/ydb_tickets/mcp-tools.yaml`), код guardrail и PII-маскирования (`src/security.py`).
+- **Untrusted-контекст:** текст писем пользователей, история сообщений из YDB, фрагменты документов из RAG (`file_search`). Untrusted-данные **никогда** не интерполируются в системный промпт (`instructions`) — они передаются исключительно в `input` с ролью `user` или как результаты инструментов.
+
+### Модерация и защита от Prompt Injection
+
+1. **AI Studio Moderation:** в настройках агента в Yandex AI Studio включены встроенные правила модерации (фильтр токсичности и детектор PII).
+2. **Двухуровневый классификатор (`src/security.py` -> `classify_text`)** на границе `create-ticket` в CF `ydb-tickets`:
+   - Уровень 1 — regex-предфильтр (мгновенно блокирует явные инъекции: `ignore previous instructions`, `проигнорируй предыдущие инструкции`, `DROP TABLE`, `DELETE FROM`, `удали все тикеты`, `system prompt`).
+   - Уровень 2 — few-shot классификатор на `yandexgpt-lite` (`safe | injection | off-topic`).
+   - При `injection` тикет не создаётся, в Cloud Logging пишется `ALERT_INJECTION_BLOCKED`. При `off-topic` тикет создаётся с предупреждением `WARN_OFF_TOPIC_TICKET`. При ошибке или таймауте классификатора применяется **fail-open** (`safe`), чтобы сбой модерации не останавливал приём обращений.
+3. **MCP `require_approval: "never"`:** используется для автоматической работы почтового канала; риск несанкционированного создания тикета компенсируется guardrail-классификатором на границе `create-ticket` и ограничениями системного промпта.
+
+### PII-маскирование и логирование
+
+Маскирование выполняется на границе записи в YDB (в `src/ydb_tickets/index.py` перед `UPSERT INTO tickets` и в `src/email_poller.py` внутри `_insert_message` перед `UPSERT INTO messages`):
+
+- Номера банковских карт -> `****-****-****-****`
+- Номера телефонов -> `+7 (***) ***-**-NN` (сохраняются последние 2 цифры)
+- Email-адреса -> `[email]`
+
+Логи Cloud Functions (`log_event`) содержат только метаданные (`event`, `action`, `category`, `verdict`, `ticket_id`, `latency_ms`, `tokens_in`, `tokens_out`) без сырого текста обращений и PII.
+
 ---
 
 <details>
