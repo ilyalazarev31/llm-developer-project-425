@@ -280,6 +280,18 @@ def _extract_output_text(payload: dict[str, Any]) -> str:
     return "\n".join(chunks).strip()
 
 
+def _extract_tool_calls(payload: dict[str, Any]) -> list[str]:
+    calls: list[str] = []
+    for item in payload.get("output") or []:
+        item_type = str(item.get("type") or "")
+        if item_type == "file_search_call":
+            calls.append("file_search")
+        elif item_type == "mcp_call":
+            name = item.get("name") or item.get("tool_name") or "unknown"
+            calls.append(f"mcp:{name}")
+    return calls
+
+
 def _extract_ticket_id(payload: dict[str, Any]) -> str | None:
     for item in payload.get("output") or []:
         if item.get("type") != "mcp_call":
@@ -437,6 +449,16 @@ def _process_message(
     usage = payload.get("usage") or {}
     tokens_in = int(usage.get("input_tokens") or 0)
     tokens_out = int(usage.get("output_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or (tokens_in + tokens_out))
+    tool_calls = _extract_tool_calls(payload)
+    log_event(
+        "AGENT_OK",
+        latency_ms=latency_ms,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        total_tokens=total_tokens,
+        tool_calls=tool_calls,
+    )
     agent_msg_id = str(uuid.uuid4())
     _insert_message(
         pool,
@@ -452,15 +474,15 @@ def _process_message(
     ticket_id = _extract_ticket_id(payload)
     if ticket_id:
         _attach_ticket_id(pool, user_id, [user_msg_id, agent_msg_id], ticket_id)
+    _send_reply(from_addr, subject, answer, message_id, references)
     log_event(
-        "MESSAGE_PROCESSED",
+        "SEND_OK",
         latency_ms=latency_ms,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
         has_ticket=bool(ticket_id),
         ticket_id=ticket_id,
     )
-    _send_reply(from_addr, subject, answer, message_id, references)
 
 
 def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str, Any]:
@@ -487,6 +509,7 @@ def handle(event: dict[str, Any] | None = None, context: Any = None) -> dict[str
             if status != "OK":
                 raise RuntimeError("IMAP SEARCH UNSEEN failed")
             numbers = data[0].split() if data and data[0] else []
+            log_event("GOT_UNSEEN", count=len(numbers))
             for num in numbers:
                 try:
                     _process_message(
