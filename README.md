@@ -165,10 +165,18 @@ python3 scripts/check_telemetry.py
 ```bash
 git clone https://github.com/ilyalazarev31/llm-developer-project-425.git
 cd llm-developer-project-425
-cp env.example .env
+cp .env.example .env
 ```
 
 Заполните `.env` (YDB, почта, `PROMPT_ID`, `VECTOR_STORE_ID`, `MCP_SERVER_URL`, `OPERATOR_EMAIL`). Секреты (пароль приложения почты `email-credentials`, `AI_STUDIO_API_KEY`, реквизиты YDB) хранятся в Yandex Lockbox и прокидываются в Cloud Functions через `--secret`.
+
+Инициализация таблиц YDB (`tickets`, `messages` и вторичный индекс из `src/ydb_tickets/schema.sql`):
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r src/requirements-poller.txt
+python3 scripts/init_schema.py
+```
 
 Ручной запуск эскалации:
 

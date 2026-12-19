@@ -1,2 +1,8 @@
 /.env
 /.venv/
+__pycache__/
+*.py[cod]
+authorized_key.json
+*.key
+*.pem
+.DS_Store
